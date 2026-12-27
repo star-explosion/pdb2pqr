@@ -1,0 +1,137 @@
+name: Check APBS sizing with numeric segment handling from PR 539
+on:
+  push:
+    branches: ['verify/apbs-layout-3da254b']
+permissions:
+  contents: read
+jobs:
+  combined:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: e1b16a83f0db516be9fd70f8af4b3cbd1edecf7d
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.12.10'
+          activate-environment: 'true'
+      - name: Apply the five files from the pre-merge tree of 539 for this job only
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = e1b16a83f0db516be9fd70f8af4b3cbd1edecf7d
+          test "$(git rev-parse HEAD^)" = 0be42aa295e0a75e98f45d19df7fabe724fb5a0e
+          git fetch --no-tags --depth=2 https://github.com/Electrostatics/pdb2pqr.git refs/pull/539/merge
+          test "$(git rev-parse FETCH_HEAD)" = 1c4d29c90f3b31742d6f9f88c8c378338a2a3698
+          test "$(git rev-parse FETCH_HEAD^1)" = "$(git rev-parse HEAD^)"
+          test "$(git rev-parse FETCH_HEAD^2)" = 3da254b2780c1a0f925060d5786c35e69d99d58e
+          files='pdb2pqr/psize.py pdb2pqr/structures.py tests/core_test.py tests/io_test.py tests/psize_test.py'
+          test "$(git diff --name-only HEAD^ FETCH_HEAD)" = "$(printf '%s\n' $files)"
+          git restore --source=FETCH_HEAD --worktree -- $files
+          git diff --exit-code FETCH_HEAD -- $files
+          test "$(git diff --name-only FETCH_HEAD)" = "$(printf '%s\n' pdb2pqr/io.py tests/cli_test.py)"
+          git diff --check FETCH_HEAD
+          git log -1 --format="MERGE %H %P" FETCH_HEAD
+          uv pip sync requirements-ci.txt
+          uv pip install --no-deps --no-build-isolation -e .
+      - name: Check the shifted layout with adjacent coordinates and a chain ID
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from unittest.mock import patch
+          from pdb2pqr import io, psize
+          from pdb2pqr.structures import Atom
+          import math
+          a=Atom(type_='ATOM')
+          a.serial=75
+          a.name='OE1'
+          a.res_name='GLUP'
+          a.chain_id='P'
+          a.res_seq=54
+          a.ins_code='A'
+          a.x=a.y=a.z=1234.567
+          a.charge=a.ffcharge=-0.61
+          a.radius=1.77
+          line=a.get_pqr_string(chainflag=True)
+          assert line[27:30]=='A  ' and '1234.5671234.567' in line
+          Path('one.pqr').write_text(line.rstrip()+'\n')
+          obj=psize.Psize()
+          with patch.object(psize,'Psize',return_value=obj):
+              io.dump_apbs('one.pqr','one.in')
+          assert (obj.gotatom,obj.gothet)==(1,0) and math.isclose(obj.charge,-0.61)
+          assert all(math.isclose(x,1234.567) for x in obj.center)
+          assert 'mol pqr one.pqr' in Path('one.in').read_text()
+          print('CHECK shifted record',obj.gotatom,obj.charge,obj.center)
+          PY
+      - name: Compare atomic counts, total charge, grid dimensions and template bytes
+        run: |
+          export PYTHONHASHSEED=0
+          python -u - <<'PY'
+          import ast, subprocess, platform, logging, os, statistics, sys, time
+          from pathlib import Path
+          from pdb2pqr import io, main, psize
+          logging.disable(logging.CRITICAL)
+          print('ENV',platform.python_version(),io.__file__)
+          assert Path(io.__file__).resolve()==Path('pdb2pqr/io.py').resolve()
+          text=subprocess.check_output(['git','show','HEAD^:pdb2pqr/io.py'],text=True)
+          fn=next(n for n in ast.parse(text).body if getattr(n,'name',None)=='dump_apbs')
+          scope=vars(io).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'upstream','exec'),scope)
+          before,after=scope['dump_apbs'],io.dump_apbs
+          files=sorted(Path('tests/data').glob('*.pqr'))
+          output=Path('sizing.in')
+          assert len(files)>=40
+          import math
+          from unittest.mock import patch
+          class Tracked(psize.Psize):
+              def __init__(self):
+                  super().__init__()
+                  self.calls=0
+              def parse_input(self,filename):
+                  self.calls+=1
+                  return super().parse_input(filename)
+          def read(f,p):
+              obj=Tracked()
+              with patch.object(psize,'Psize',return_value=obj) as maker:
+                  f(str(p),str(output))
+                  maker.assert_called_once_with()
+              assert output.is_file() and output.stat().st_size
+              payload=output.read_bytes()
+              output.unlink()
+              return obj,payload
+          print('CHECK',len(files),'fixtures')
+          assert len(files)==49
+          nhet=ncharge=0
+          for p in files:
+              raw=[l for l in p.read_text().splitlines() if l.startswith(('ATOM','HETATM'))]
+              atoms=sum(l.startswith('ATOM') for l in raw)
+              het=len(raw)-atoms
+              expected=math.fsum(psize.parse_atom_fields(l)[1] for l in raw)
+              independent=None
+              if 'whitespace' in p.name:
+                  independent=math.fsum(float(l.split()[-2]) for l in raw)
+                  assert math.isclose(independent,expected,abs_tol=1e-8),p
+              old,a=read(before,p)
+              new,b=read(after,p)
+              assert a==b and old.calls==2 and new.calls==1,p
+              assert (new.gotatom,new.gothet)==(atoms,het),p
+              assert (old.gotatom,old.gothet)==(2*atoms,2*het),p
+              assert math.isclose(old.charge,2*expected,rel_tol=1e-9,abs_tol=1e-8),p
+              assert math.isclose(new.charge,expected,rel_tol=1e-9,abs_tol=1e-8),p
+              fields=['minlen','maxlen','mol_length','center','coarse_length','fine_length','ngrid','proc_grid','nsmall','nfocus']
+              assert all(getattr(old,k)==getattr(new,k) for k in fields),p
+              if het:nhet+=1
+              if abs(expected)>1e-8:ncharge+=1
+              if p.name.startswith(('1A1P','1AFS_ff=AMBER')) or het and nhet==1:
+                  print('INPUT',p.name,atoms,het,'old/new/single sum',old.charge,new.charge,expected)
+          print('RESULT',len(files),'old 2 reads, new 1 read, record counts and charge validated, geometry and template equal;',nhet,'with HETATM;',ncharge,'with nonzero charge')
+          print('CHECK independent whitespace sums',sum('whitespace' in p.name for p in files))
+          PY
+      - name: Test the full combined tree
+        if: always()
+        run: python -m pytest -q -o log_cli=false --tb=short
