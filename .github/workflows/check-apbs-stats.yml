@@ -1,0 +1,133 @@
+name: Check APBS accounting, grid preservation and upstream branch conflicts
+on:
+  push:
+    branches: ['verify/apbs-counts-a5b7ee3']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 33
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: a5b7ee37c25d5f670e367a86a300b4c8d9e0d64e
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.10"
+          activate-environment: "true"
+      - name: Verify commits and install from the upstream lock
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = a5b7ee37c25d5f670e367a86a300b4c8d9e0d64e
+          test "$(git rev-parse HEAD^)" = 3717dcfa0478191b6d8c10cff05c9163bf961143
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          uv pip sync requirements-ci.txt
+          uv pip install --no-deps --no-build-isolation -e .
+          python --version
+          ruff check . --config=ruff_essential.toml --statistics
+          ruff check --select I pdb2pqr/io.py tests/cli_test.py
+          ruff format --check pdb2pqr/io.py tests/cli_test.py
+          ruff check --exit-zero tests/cli_test.py
+      - name: Show the regression on the original parser
+        run: |
+          export PYTHONDONTWRITEBYTECODE=1
+          git show HEAD^:pdb2pqr/io.py > pdb2pqr/io.py
+          rc=0
+          python -m pytest -o log_cli=false -q tests/cli_test.py::test_apbs_input_counts_each_atom_once > before.log 2>&1 || rc=$?
+          git show HEAD:pdb2pqr/io.py > pdb2pqr/io.py
+          tail -40 before.log
+          test "$rc" = 1
+          grep -F 'assert size.gotatom + size.gothet == atoms' before.log
+          git diff --exit-code
+          python -m pytest -o log_cli=false -q tests/cli_test.py tests/psize_test.py tests/inputgen_test.py
+      - name: Compare atomic counts, total charge, grid dimensions and template bytes
+        run: |
+          export PYTHONHASHSEED=0
+          python -u - <<'PY'
+          import ast, subprocess, platform, logging, os, statistics, sys, time
+          from pathlib import Path
+          from pdb2pqr import io, main, psize
+          logging.disable(logging.CRITICAL)
+          print('ENV',platform.python_version(),io.__file__)
+          assert Path(io.__file__).resolve()==Path('pdb2pqr/io.py').resolve()
+          text=subprocess.check_output(['git','show','HEAD^:pdb2pqr/io.py'],text=True)
+          fn=next(n for n in ast.parse(text).body if getattr(n,'name',None)=='dump_apbs')
+          scope=vars(io).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'upstream','exec'),scope)
+          before,after=scope['dump_apbs'],io.dump_apbs
+          files=sorted(Path('tests/data').glob('*.pqr'))
+          output=Path('sizing.in')
+          assert len(files)>=40
+          import math
+          from unittest.mock import patch
+          class Tracked(psize.Psize):
+              def __init__(self):
+                  super().__init__()
+                  self.calls=0
+              def parse_input(self,filename):
+                  self.calls+=1
+                  return super().parse_input(filename)
+          def read(f,p):
+              obj=Tracked()
+              with patch.object(psize,'Psize',return_value=obj) as maker:
+                  f(str(p),str(output))
+                  maker.assert_called_once_with()
+              assert output.is_file() and output.stat().st_size
+              payload=output.read_bytes()
+              output.unlink()
+              return obj,payload
+          print('CHECK',len(files),'fixtures')
+          assert len(files)==49
+          nhet=ncharge=0
+          for p in files:
+              raw=[l for l in p.read_text().splitlines() if l.startswith(('ATOM','HETATM'))]
+              atoms=sum(l.startswith('ATOM') for l in raw)
+              het=len(raw)-atoms
+              expected=math.fsum(psize.parse_atom_fields(l)[1] for l in raw)
+              independent=None
+              if 'whitespace' in p.name:
+                  independent=math.fsum(float(l.split()[-2]) for l in raw)
+                  assert math.isclose(independent,expected,abs_tol=1e-8),p
+              old,a=read(before,p)
+              new,b=read(after,p)
+              assert a==b and old.calls==2 and new.calls==1,p
+              assert (new.gotatom,new.gothet)==(atoms,het),p
+              assert (old.gotatom,old.gothet)==(2*atoms,2*het),p
+              assert math.isclose(old.charge,2*expected,rel_tol=1e-9,abs_tol=1e-8),p
+              assert math.isclose(new.charge,expected,rel_tol=1e-9,abs_tol=1e-8),p
+              fields=['minlen','maxlen','mol_length','center','coarse_length','fine_length','ngrid','proc_grid','nsmall','nfocus']
+              assert all(getattr(old,k)==getattr(new,k) for k in fields),p
+              if het:nhet+=1
+              if abs(expected)>1e-8:ncharge+=1
+              if p.name.startswith(('1A1P','1AFS_ff=AMBER')) or het and nhet==1:
+                  print('INPUT',p.name,atoms,het,'old/new/single sum',old.charge,new.charge,expected)
+          print('RESULT',len(files),'old 2 reads, new 1 read, record counts and charge validated, geometry and template equal;',nhet,'with HETATM;',ncharge,'with nonzero charge')
+          print('CHECK independent whitespace sums',sum('whitespace' in p.name for p in files))
+          PY
+      - name: Compare conflicts against the unmodified upstream with git merge-tree only
+        if: always()
+        run: |
+          python -u - <<'PY'
+          import subprocess
+          def git(*args):
+              return subprocess.check_output(['git',*args],text=True).strip()
+          for number,sha in [(540,'66dd5c4c4866b2fb128566c9ce3b9d70961cbc6d'),(468,'b9af827c876586dbeb86781822517b607dbe76ba')]:
+              git('fetch','--no-tags','https://github.com/Electrostatics/pdb2pqr.git','refs/pull/%d/head'%number)
+              assert git('rev-parse','FETCH_HEAD')==sha
+              conflicts=[]
+              for ref in ['HEAD^','HEAD']:
+                  r=subprocess.run(['git','merge-tree','--write-tree','--name-only',ref,sha],capture_output=True,text=True)
+                  assert r.returncode in (0,1),r.stderr
+                  paths=r.stdout.split('\n\n')[0].splitlines()[1:]
+                  print('MERGE',number,ref,'exit',r.returncode,'conflicts',paths)
+                  assert bool(paths)==bool(r.returncode)
+                  conflicts.append(paths)
+              assert conflicts[0]==conflicts[1]
+          PY
