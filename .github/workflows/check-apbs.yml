@@ -1,0 +1,112 @@
+name: Check APBS input generation and compare complete output
+on:
+  push:
+    branches: ['verify/apbs-a5b7ee3']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 33
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: a5b7ee37c25d5f670e367a86a300b4c8d9e0d64e
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.10"
+          activate-environment: "true"
+      - name: Verify commits and install from the upstream lock
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = a5b7ee37c25d5f670e367a86a300b4c8d9e0d64e
+          test "$(git rev-parse HEAD^)" = 3717dcfa0478191b6d8c10cff05c9163bf961143
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          uv pip sync requirements-ci.txt
+          uv pip install --no-deps --no-build-isolation -e .
+          python --version
+          ruff check . --config=ruff_essential.toml --statistics
+          ruff check --select I pdb2pqr/io.py tests/cli_test.py
+          ruff format --check pdb2pqr/io.py tests/cli_test.py
+          ruff check --exit-zero tests/cli_test.py
+      - name: Show the regression on the original parser
+        run: |
+          export PYTHONDONTWRITEBYTECODE=1
+          git show HEAD^:pdb2pqr/io.py > pdb2pqr/io.py
+          rc=0
+          python -m pytest -o log_cli=false -q tests/cli_test.py::test_apbs_input_counts_each_atom_once > before.log 2>&1 || rc=$?
+          git show HEAD:pdb2pqr/io.py > pdb2pqr/io.py
+          tail -40 before.log
+          test "$rc" = 1
+          grep -F 'assert size.gotatom + size.gothet == atoms' before.log
+          git diff --exit-code
+          python -m pytest -o log_cli=false -q tests/cli_test.py tests/psize_test.py tests/inputgen_test.py
+      - name: Check APBS templates, atom counts, and CLI timings
+        run: |
+          export PYTHONHASHSEED=0
+          python -u - <<'PY'
+          import ast, subprocess, platform, logging, os, statistics, sys, time
+          from pathlib import Path
+          from pdb2pqr import io, main, psize
+          logging.disable(logging.CRITICAL)
+          print('ENV',platform.python_version(),io.__file__)
+          assert Path(io.__file__).resolve()==Path('pdb2pqr/io.py').resolve()
+          text=subprocess.check_output(['git','show','HEAD^:pdb2pqr/io.py'],text=True)
+          fn=next(n for n in ast.parse(text).body if getattr(n,'name',None)=='dump_apbs')
+          scope=vars(io).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'upstream','exec'),scope)
+          before,after=scope['dump_apbs'],io.dump_apbs
+          files=sorted(Path('tests/data').glob('*.pqr'))
+          output=Path('sizing.in')
+          assert len(files)>=40
+          def render(func,path):
+              try:
+                  func(str(path),str(output))
+              except (ValueError,TypeError,OverflowError) as e:
+                  return type(e).__name__,str(e)
+              return output.read_bytes()
+          counts=[0,0]
+          for path in files:
+              a,b=render(before,path),render(after,path)
+              assert a==b,path
+              counts[not isinstance(b,bytes)]+=1
+              if not isinstance(b,bytes):print('CONTROL',path,b)
+          print('CHECK templates and matching errors',counts)
+          def timed(label,call,n):
+              stats={before:[],after:[]}
+              ref=None
+              for i in range(n+2):
+                  for f in ([before,after] if i%2==0 else [after,before]):
+                      io.dump_apbs=f
+                      start=time.perf_counter_ns()
+                      call()
+                      ms=(time.perf_counter_ns()-start)/1e6
+                      data=output.read_bytes()
+                      if label.startswith('api'):data+=Path('converted.pqr').read_bytes()
+                      if ref is None:ref=data
+                      assert data==ref,(label,i)
+                      if i>=2:stats[f].append(ms)
+              x,y=stats.values()
+              print('RESULT',label,n,round(statistics.median(x),4),round(statistics.median(y),4),sum(a>b for a,b in zip(x,y)))
+              print('SAMPLES',label,[[round(t,3) for t in v] for v in stats.values()])
+          for name in ['1A1P_assign-only_whitespace_ff=AMBER','1AFS_ff=AMBER','1AFS_apbs-input_include-header_whitespace_ff=AMBER']:
+              path='tests/data/'+name+'.pqr'
+              s=psize.Psize()
+              s.run_psize(path)
+              print('INPUT',name,s.gotatom,s.gothet,s.charge)
+              timed('dump '+name,lambda:io.dump_apbs(path,str(output)),12)
+          for code in ['1A1P','1AFS']:
+              argv=['--ff=AMBER','--whitespace','--assign-only','--apbs-input',str(output),'tests/data/'+code+'.pdb','converted.pqr']
+              timed('api '+code,lambda:main.run_pdb2pqr(argv),8)
+          PY
+      - name: Run the complete upstream test suite
+        if: always() && !cancelled()
+        run: |
+          git diff --exit-code HEAD -- pdb2pqr tests
+          python -m pytest -o log_cli=false -q --tb=short
