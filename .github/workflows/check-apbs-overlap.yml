@@ -1,0 +1,92 @@
+name: Build documentation and check APBS sizing with the proposed PQR layout
+on:
+  push:
+    branches: ['verify/apbs-overlap-0be42aa']
+permissions:
+  contents: read
+jobs:
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: e1b16a83f0db516be9fd70f8af4b3cbd1edecf7d
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Build both formats from the standalone submission
+        run: |
+          test "$(git rev-parse HEAD)" = e1b16a83f0db516be9fd70f8af4b3cbd1edecf7d
+          python -m pip install --upgrade pip
+          python -m pip install -r docs/requirements.txt
+          python -m sphinx -b html docs/source "$RUNNER_TEMP/html" -W
+          python -m sphinx -b text docs/source "$RUNNER_TEMP/text" -W
+          test -s "$RUNNER_TEMP/html/index.html"
+          test -s "$RUNNER_TEMP/text/index.txt"
+  combined:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: e1b16a83f0db516be9fd70f8af4b3cbd1edecf7d
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.12.10'
+          activate-environment: 'true'
+      - name: Apply the five files from the pre-merge tree of 539 for this job only
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = e1b16a83f0db516be9fd70f8af4b3cbd1edecf7d
+          test "$(git rev-parse HEAD^)" = 0be42aa295e0a75e98f45d19df7fabe724fb5a0e
+          git fetch --no-tags --depth=2 https://github.com/Electrostatics/pdb2pqr.git refs/pull/539/merge
+          test "$(git rev-parse FETCH_HEAD)" = b3f965e77612b4e30cb554201e754e2bda289fff
+          test "$(git rev-parse FETCH_HEAD^1)" = "$(git rev-parse HEAD^)"
+          test "$(git rev-parse FETCH_HEAD^2)" = 35d83766dea630f6573df0448e8bca4aaada9745
+          files='pdb2pqr/psize.py pdb2pqr/structures.py tests/core_test.py tests/io_test.py tests/psize_test.py'
+          test "$(git diff --name-only HEAD^ FETCH_HEAD)" = "$(printf '%s\n' $files)"
+          git restore --source=FETCH_HEAD --worktree -- $files
+          git diff --exit-code FETCH_HEAD -- $files
+          test "$(git diff --name-only FETCH_HEAD)" = "$(printf '%s\n' pdb2pqr/io.py tests/cli_test.py)"
+          git diff --check FETCH_HEAD
+          git log -1 --format="MERGE %H %P" FETCH_HEAD
+          uv pip sync requirements-ci.txt
+          uv pip install --no-deps --no-build-isolation -e .
+      - name: Check the shifted layout with adjacent coordinates and a chain ID
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from unittest.mock import patch
+          from pdb2pqr import io, psize
+          from pdb2pqr.structures import Atom
+          import math
+          a=Atom(type_='ATOM')
+          a.serial=75
+          a.name='OE1'
+          a.res_name='GLUP'
+          a.chain_id='P'
+          a.res_seq=54
+          a.ins_code='A'
+          a.x=a.y=a.z=1234.567
+          a.charge=a.ffcharge=-0.61
+          a.radius=1.77
+          line=a.get_pqr_string(chainflag=True)
+          assert line[27:30]=='A  ' and '1234.5671234.567' in line
+          Path('one.pqr').write_text(line.rstrip()+'\n')
+          obj=psize.Psize()
+          with patch.object(psize,'Psize',return_value=obj):
+              io.dump_apbs('one.pqr','one.in')
+          assert (obj.gotatom,obj.gothet)==(1,0) and math.isclose(obj.charge,-0.61)
+          assert all(math.isclose(x,1234.567) for x in obj.center)
+          assert 'mol pqr one.pqr' in Path('one.in').read_text()
+          print('CHECK shifted record',obj.gotatom,obj.charge,obj.center)
+          PY
+      - name: Run combined IO, core, CLI, grid and input tests
+        run: python -m pytest -q -o log_cli=false --tb=short tests/io_test.py tests/core_test.py tests/cli_test.py tests/psize_test.py tests/inputgen_test.py
