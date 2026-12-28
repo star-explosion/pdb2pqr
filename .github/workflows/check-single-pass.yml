@@ -1,0 +1,424 @@
+name: Verify single-pass APBS input generation after the PQR parser update
+on:
+  push:
+    branches: ['verify/apbs-after-539-79bc096']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 33
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8c7041247a2f9be2b18647a5c1151a0052a95caf
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          version: "0.12.10"
+          activate-environment: "true"
+      - name: Verify commits and install from the upstream lock
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 8c7041247a2f9be2b18647a5c1151a0052a95caf
+          test "$(git rev-parse HEAD^)" = 79bc096ceb43481d1c32e606991ef4dbd84d0505
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          lscpu | grep "Model name"
+          uv pip sync requirements-ci.txt
+          uv pip install --no-deps --no-build-isolation -e .
+          python --version
+          ruff check . --config=ruff_essential.toml --statistics
+          ruff check --select I pdb2pqr/io.py tests/cli_test.py
+          ruff format --check pdb2pqr/io.py tests/cli_test.py
+          ruff check --exit-zero tests/cli_test.py
+      - name: Show the regression on the original parser
+        run: |
+          export PYTHONDONTWRITEBYTECODE=1
+          git show HEAD^:pdb2pqr/io.py > pdb2pqr/io.py
+          rc=0
+          python -m pytest -o log_cli=false -q tests/cli_test.py::test_apbs_input_counts_each_atom_once > before.log 2>&1 || rc=$?
+          git show HEAD:pdb2pqr/io.py > pdb2pqr/io.py
+          tail -40 before.log
+          test "$rc" = 1
+          grep -F 'assert size.gotatom + size.gothet == atoms' before.log
+          git diff --exit-code
+          python -m pytest -o log_cli=false -q tests/cli_test.py tests/psize_test.py tests/inputgen_test.py
+      - name: Check APBS templates, atom counts, and CLI timings
+        run: |
+          export PYTHONHASHSEED=0
+          python -u - <<'PY'
+          import ast, subprocess, platform, logging, os, statistics, sys, time
+          from pathlib import Path
+          from pdb2pqr import io, main, psize
+          logging.disable(logging.CRITICAL)
+          print('ENV',platform.python_version(),io.__file__)
+          assert Path(io.__file__).resolve()==Path('pdb2pqr/io.py').resolve()
+          text=subprocess.check_output(['git','show','HEAD^:pdb2pqr/io.py'],text=True)
+          fn=next(n for n in ast.parse(text).body if getattr(n,'name',None)=='dump_apbs')
+          scope=vars(io).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'upstream','exec'),scope)
+          before,after=scope['dump_apbs'],io.dump_apbs
+          files=sorted(Path('tests/data').glob('*.pqr'))
+          output=Path('sizing.in')
+          assert len(files)>=40
+          def render(func,path):
+              try:
+                  func(str(path),str(output))
+              except (ValueError,TypeError,OverflowError) as e:
+                  return type(e).__name__,str(e)
+              return output.read_bytes()
+          counts=[0,0]
+          for path in files:
+              a,b=render(before,path),render(after,path)
+              assert a==b,path
+              counts[not isinstance(b,bytes)]+=1
+              if not isinstance(b,bytes):print('CONTROL',path,b)
+          print('CHECK templates and matching errors',counts)
+          def timed(label,call,n):
+              stats={before:[],after:[]}
+              ref=None
+              for i in range(n+2):
+                  for f in ([before,after] if i%2==0 else [after,before]):
+                      io.dump_apbs=f
+                      start=time.perf_counter_ns()
+                      call()
+                      ms=(time.perf_counter_ns()-start)/1e6
+                      data=output.read_bytes()
+                      if label.startswith('api'):data+=Path('converted.pqr').read_bytes()
+                      if ref is None:ref=data
+                      assert data==ref,(label,i)
+                      if i>=2:stats[f].append(ms)
+              x,y=stats.values()
+              print('RESULT',label,n,round(statistics.median(x),4),round(statistics.median(y),4),sum(a>b for a,b in zip(x,y)))
+              print('SAMPLES',label,[[round(t,3) for t in v] for v in stats.values()])
+          for name in ['1A1P_assign-only_whitespace_ff=AMBER','1AFS_ff=AMBER','1AFS_apbs-input_include-header_whitespace_ff=AMBER']:
+              path='tests/data/'+name+'.pqr'
+              s=psize.Psize()
+              s.run_psize(path)
+              print('INPUT',name,s.gotatom,s.gothet,s.charge)
+              timed('dump '+name,lambda:io.dump_apbs(path,str(output)),12)
+          PY
+      - name: Compare complete commands in separate processes
+        run: |
+          export PYTHONHASHSEED=0
+          export OPENBLAS_NUM_THREADS=1
+          git worktree add --detach ../upstream HEAD^
+          mkdir -p comparison
+          python -u - <<'PY'
+          import os,platform,statistics,subprocess,sys,time
+          from pathlib import Path
+          wd=Path('comparison').resolve()
+          before=Path('../upstream').resolve()
+          after=Path.cwd()
+          versions=[before,after]
+          env={v:dict(os.environ,PYTHONPATH=str(v))for v in versions}
+          for v in versions:
+              mod=subprocess.check_output([sys.executable,'-c','from pdb2pqr import io; print(io.__file__)'],env=env[v],cwd=wd,text=True).strip()
+              assert Path(mod).resolve()==v/'pdb2pqr/io.py',mod
+              print('ENV',platform.python_version(),mod)
+          for code,flags in [('1A1P',['--assign-only']),('1AFS',[])]:
+              argv=[sys.executable,'-m','pdb2pqr','--ff=AMBER','--whitespace',*flags,'--apbs-input','out.in',str(after/'tests/data'/(code+'.pdb')),'out.pqr']
+              print('INPUT',argv)
+              results={v:[] for v in versions}
+              ref=None
+              for i in range(10):
+                  for v in (versions if i%2==0 else versions[::-1]):
+                      for p in ['out.pqr','out.in','out.log']:
+                          (wd/p).unlink(missing_ok=True)
+                      start=time.perf_counter_ns()
+                      proc=subprocess.run(argv,cwd=wd,env=env[v],capture_output=True)
+                      ms=(time.perf_counter_ns()-start)/1e6
+                      assert proc.returncode==0,proc.stderr[-650:]
+                      pair=[(wd/p).read_bytes()for p in ['out.pqr','out.in']]
+                      assert all(pair) and b'mol pqr out.pqr' in pair[1]
+                      if ref is None:ref=pair
+                      assert ref[1]==pair[1],(code,i,'APBS')
+                      assert ref[0]==pair[0],(code,i,'PQR')
+                      if i>=2:results[v].append(ms)
+                      print('ROUND',code,i,v.name,round(ms,2),list(map(len,pair)))
+              x,y=results.values()
+              print('RESULT cli',code,round(statistics.median(x),3),round(statistics.median(y),3),sum(a>b for a,b in zip(x,y)),len(x))
+          PY
+      - name: Compare atomic counts, total charge, grid dimensions and template bytes
+        run: |
+          export PYTHONHASHSEED=0
+          python -u - <<'PY'
+          import ast, subprocess, platform, logging, os, statistics, sys, time
+          from pathlib import Path
+          from pdb2pqr import io, main, psize
+          logging.disable(logging.CRITICAL)
+          print('ENV',platform.python_version(),io.__file__)
+          assert Path(io.__file__).resolve()==Path('pdb2pqr/io.py').resolve()
+          text=subprocess.check_output(['git','show','HEAD^:pdb2pqr/io.py'],text=True)
+          fn=next(n for n in ast.parse(text).body if getattr(n,'name',None)=='dump_apbs')
+          scope=vars(io).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'upstream','exec'),scope)
+          before,after=scope['dump_apbs'],io.dump_apbs
+          files=sorted(Path('tests/data').glob('*.pqr'))
+          output=Path('sizing.in')
+          assert len(files)>=40
+          import math
+          from unittest.mock import patch
+          class Tracked(psize.Psize):
+              def __init__(self):
+                  super().__init__()
+                  self.calls=0
+              def parse_input(self,filename):
+                  self.calls+=1
+                  return super().parse_input(filename)
+          def read(f,p):
+              obj=Tracked()
+              with patch.object(psize,'Psize',return_value=obj) as maker:
+                  f(str(p),str(output))
+                  maker.assert_called_once_with()
+              assert output.is_file() and output.stat().st_size
+              payload=output.read_bytes()
+              output.unlink()
+              return obj,payload
+          print('CHECK',len(files),'fixtures')
+          assert len(files)==49
+          nhet=ncharge=0
+          for p in files:
+              raw=[l for l in p.read_text().splitlines() if l.startswith(('ATOM','HETATM'))]
+              atoms=sum(l.startswith('ATOM') for l in raw)
+              het=len(raw)-atoms
+              expected=math.fsum(psize.parse_atom_fields(l)[1] for l in raw)
+              independent=None
+              if 'whitespace' in p.name:
+                  independent=math.fsum(float(l.split()[-2]) for l in raw)
+                  assert math.isclose(independent,expected,abs_tol=1e-8),p
+              old,a=read(before,p)
+              new,b=read(after,p)
+              assert a==b and old.calls==2 and new.calls==1,p
+              assert (new.gotatom,new.gothet)==(atoms,het),p
+              assert (old.gotatom,old.gothet)==(2*atoms,2*het),p
+              assert math.isclose(old.charge,2*expected,rel_tol=1e-9,abs_tol=1e-8),p
+              assert math.isclose(new.charge,expected,rel_tol=1e-9,abs_tol=1e-8),p
+              fields=['minlen','maxlen','mol_length','center','coarse_length','fine_length','ngrid','proc_grid','nsmall','nfocus']
+              assert all(getattr(old,k)==getattr(new,k) for k in fields),p
+              if het:nhet+=1
+              if abs(expected)>1e-8:ncharge+=1
+              if p.name.startswith(('1A1P','1AFS_ff=AMBER')) or het and nhet==1:
+                  print('INPUT',p.name,atoms,het,'old/new/single sum',old.charge,new.charge,expected)
+          print('RESULT',len(files),'old 2 reads, new 1 read, record counts and charge validated, geometry and template equal;',nhet,'with HETATM;',ncharge,'with nonzero charge')
+          print('CHECK independent whitespace sums',sum('whitespace' in p.name for p in files))
+          PY
+      - name: Compare conflicts against the unmodified upstream with git merge-tree only
+        if: always()
+        run: |
+          python -u - <<'PY'
+          import subprocess
+          def git(*args):
+              return subprocess.check_output(['git',*args],text=True).strip()
+          for number,sha in [(540,'66dd5c4c4866b2fb128566c9ce3b9d70961cbc6d'),(468,'b9af827c876586dbeb86781822517b607dbe76ba')]:
+              git('fetch','--no-tags','https://github.com/Electrostatics/pdb2pqr.git','refs/pull/%d/head'%number)
+              assert git('rev-parse','FETCH_HEAD')==sha
+              conflicts=[]
+              for ref in ['HEAD^','HEAD']:
+                  r=subprocess.run(['git','merge-tree','--write-tree','--name-only',ref,sha],capture_output=True,text=True)
+                  assert r.returncode in (0,1),r.stderr
+                  paths=r.stdout.split('\n\n')[0].splitlines()[1:]
+                  print('MERGE',number,ref,'exit',r.returncode,'conflicts',paths)
+                  assert bool(paths)==bool(r.returncode)
+                  conflicts.append(paths)
+              assert conflicts[0]==conflicts[1]
+          PY
+      - name: Run the complete upstream test suite
+        if: always() && !cancelled()
+        run: |
+          git diff --exit-code HEAD -- pdb2pqr tests
+          python -m pytest -o log_cli=false -q --tb=short
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8c7041247a2f9be2b18647a5c1151a0052a95caf
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Build both formats from the standalone submission
+        run: |
+          test "$(git rev-parse HEAD)" = 8c7041247a2f9be2b18647a5c1151a0052a95caf
+          python -m pip install --upgrade pip
+          python -m pip install -r docs/requirements.txt
+          python -m sphinx -b html docs/source "$RUNNER_TEMP/html" -W
+          python -m sphinx -b text docs/source "$RUNNER_TEMP/text" -W
+          test -s "$RUNNER_TEMP/html/index.html"
+          test -s "$RUNNER_TEMP/text/index.txt"
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10','3.11','3.12','3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8c7041247a2f9be2b18647a5c1151a0052a95caf
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          version: "0.12.10"
+          activate-environment: "true"
+          enable-cache: false
+      - name: Check candidate and use the CI lock
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 8c7041247a2f9be2b18647a5c1151a0052a95caf
+          test "$(git rev-parse HEAD^)" = 79bc096ceb43481d1c32e606991ef4dbd84d0505
+          git diff --check HEAD^ HEAD
+          python --version
+          uv pip sync requirements-ci.txt
+          uv pip install --no-deps --no-build-isolation -e .
+          python -c "import pdb2pqr.io as io,pathlib;assert pathlib.Path(io.__file__).resolve()==pathlib.Path('pdb2pqr/io.py').resolve()"
+      - name: Prove the APBS count regression against the original implementation
+        run: |
+          export PYTHONDONTWRITEBYTECODE=1
+          git show HEAD^:pdb2pqr/io.py > pdb2pqr/io.py
+          rc=0
+          python -m pytest -q -o log_cli=false tests/cli_test.py::test_apbs_input_counts_each_atom_once > before.log 2>&1 || rc=$?
+          git show HEAD:pdb2pqr/io.py > pdb2pqr/io.py
+          test "$rc" = 1
+          grep -F 'assert size.gotatom + size.gothet == atoms' before.log
+          grep -F ' == 205' before.log
+          git diff --exit-code
+          python -m pytest -q -o log_cli=false tests/cli_test.py::test_apbs_input_counts_each_atom_once
+      - name: Run full test suite
+        run: |
+          set -o pipefail
+          if [ "${{ matrix.python }}" = "3.14" ]; then
+            coverage run -m pytest > suite.log 2>&1 || { tail -100 suite.log; exit 1; }
+            coverage report --include='*/pdb2pqr/io.py,*/pdb2pqr/psize.py,pdb2pqr/io.py,pdb2pqr/psize.py'
+          else
+            pytest > suite.log 2>&1 || { tail -100 suite.log; exit 1; }
+          fi
+          tail -12 suite.log
+          git diff --exit-code -- pdb2pqr/io.py tests/cli_test.py
+  charmm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 33
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8c7041247a2f9be2b18647a5c1151a0052a95caf
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          version: "0.12.10"
+          activate-environment: "true"
+      - name: Verify commits and install from the upstream lock
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 8c7041247a2f9be2b18647a5c1151a0052a95caf
+          test "$(git rev-parse HEAD^)" = 79bc096ceb43481d1c32e606991ef4dbd84d0505
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          lscpu | grep "Model name"
+          uv pip sync requirements-ci.txt
+          uv pip install --no-deps --no-build-isolation -e .
+          python --version
+          ruff check . --config=ruff_essential.toml --statistics
+          ruff check --select I pdb2pqr/io.py tests/cli_test.py
+          ruff format --check pdb2pqr/io.py tests/cli_test.py
+          ruff check --exit-zero tests/cli_test.py
+      - name: Verify PQR and PDB readback and APBS input with both file formats
+        run: |
+          git worktree add --detach ../upstream HEAD^
+          python -u - <<'PY'
+          import math, os, subprocess, sys
+          from pathlib import Path
+          from pdb2pqr import pdb, psize
+          from pdb2pqr.structures import Atom
+          root = Path.cwd()
+          original = (root.parent / 'upstream').resolve()
+          assert Path(pdb.__file__).resolve() == root/'pdb2pqr/pdb.py'
+          fixture = root/'tests/data/1AJJ.pdb'
+          assert fixture.read_bytes() == (original/'tests/data/1AJJ.pdb').read_bytes()
+          runs = [('CHARMM',[]), ('CHARMM',['--whitespace']), ('AMBER',['--drop-water']), ('AMBER',['--drop-water','--whitespace'])]
+          for i,(ff,extra) in enumerate(runs):
+              outputs=[]
+              for source in (original,root):
+                  d=root/'comparisons'/str(i)/source.name
+                  d.mkdir(parents=True)
+                  env=dict(os.environ, PYTHONPATH=str(source))
+                  location=subprocess.check_output([sys.executable,'-c','from pdb2pqr import io;print(io.__file__)'],text=True,cwd=d,env=env)
+                  assert Path(location.strip()).resolve()==source/'pdb2pqr/io.py'
+                  args=[sys.executable,'-m','pdb2pqr','--ff='+ff,'--ffout=CHARMM','--titration-state-method=propka','--with-ph=2',*extra,'--pdb-output=converted.pdb','--apbs-input=output.in',str(fixture),'output.pqr']
+                  p=subprocess.run(args,cwd=d,env=env,capture_output=True)
+                  assert p.returncode==0,(args,p.stderr[-700:])
+                  out=[(d/f).read_bytes() for f in ('output.pqr','converted.pdb','output.in')]
+                  assert all(out) and b'mol pqr output.pqr' in out[2] and b'write pot dx' in out[2]
+                  outputs.append(out)
+                  with (d/'converted.pdb').open() as handle:
+                      records, errors=pdb.read_pdb(handle)
+                  assert not errors,errors
+                  names={}
+                  for rec in records:
+                      if isinstance(rec,(pdb.ATOM,pdb.HETATM)):
+                          assert not rec.alt_loc
+                          names.setdefault(rec.res_seq,set()).add(rec.res_name)
+                  assert all(len(ss)==1 for ss in names.values())
+                  for k in (9,16,36,37):assert names[k]=={'GLU'}
+                  for k in (25,29,32):assert names[k]=={'ASP'}
+                  if ff=='CHARMM':assert names[40]=={'ALA'} and names[42]=={'HOH'}
+                  rows=[l for l in out[0].decode().splitlines() if l.startswith(('ATOM','HETATM'))]
+                  atoms=[Atom.from_pqr_line(l) for l in rows]
+                  assert atoms and all(a is not None for a in atoms)
+                  for ks,label in [((9,16,36,37),'GLUP'),((25,29,32),'ASPP')]:
+                      for k in ks:assert {a.res_name for a in atoms if a.res_seq==k}=={label}
+                  size=psize.Psize()
+                  size.run_psize(d/'output.pqr')
+                  assert size.gotatom+size.gothet==len(atoms)
+                  assert math.isclose(size.charge,math.fsum(a.charge for a in atoms),abs_tol=1e-7)
+                  print('READBACK',i,source.name,ff,extra,len(rows),size.gothet,round(size.charge,5),list(map(len,out)))
+              for label,a,b in zip(('PQR','PDB','APBS'),*outputs):
+                  assert a==b,(i,label)
+              print('MATCH',i,ff,extra,'PQR, PDB and APBS exactly equal')
+          PY
+          git diff --exit-code HEAD -- pdb2pqr tests
+      - name: Check the shifted layout with adjacent coordinates and a chain ID
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from unittest.mock import patch
+          from pdb2pqr import io, psize
+          from pdb2pqr.structures import Atom
+          import math
+          a=Atom(type_='ATOM')
+          a.serial=75
+          a.name='OE1'
+          a.res_name='GLUP'
+          a.chain_id='P'
+          a.res_seq=54
+          a.ins_code='A'
+          a.x=a.y=a.z=1234.567
+          a.charge=a.ffcharge=-0.61
+          a.radius=1.77
+          line=a.get_pqr_string(chainflag=True)
+          assert line[27:30]=='A  ' and '1234.5671234.567' in line
+          Path('one.pqr').write_text(line.rstrip()+'\n')
+          obj=psize.Psize()
+          with patch.object(psize,'Psize',return_value=obj):
+              io.dump_apbs('one.pqr','one.in')
+          assert (obj.gotatom,obj.gothet)==(1,0) and math.isclose(obj.charge,-0.61)
+          assert all(math.isclose(x,1234.567) for x in obj.center)
+          assert 'mol pqr one.pqr' in Path('one.in').read_text()
+          print('CHECK shifted record',obj.gotatom,obj.charge,obj.center)
+          PY
