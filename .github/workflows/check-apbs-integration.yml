@@ -1,0 +1,136 @@
+name: Check APBS generation alongside blank-line and parameter fixes
+on:
+  push:
+    branches: ['verify/apbs-blank-lines-8c70412']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 33
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8c7041247a2f9be2b18647a5c1151a0052a95caf
+          fetch-depth: 60
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          version: "0.12.10"
+          activate-environment: "true"
+          enable-cache: false
+      - name: Verify commits and install from the upstream lock
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 8c7041247a2f9be2b18647a5c1151a0052a95caf
+          test "$(git rev-parse HEAD^)" = 79bc096ceb43481d1c32e606991ef4dbd84d0505
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          lscpu | grep "Model name"
+          uv pip sync requirements-ci.txt
+          uv pip install --no-deps --no-build-isolation -e .
+          python --version
+          ruff check . --config=ruff_essential.toml --statistics
+          ruff check --select I pdb2pqr/io.py tests/cli_test.py
+          ruff format --check pdb2pqr/io.py tests/cli_test.py
+          ruff check --exit-zero tests/cli_test.py
+      - name: Verify distinct revisions and test candidate plus two peer changes in all orders
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 8c7041247a2f9be2b18647a5c1151a0052a95caf
+          test "$(git rev-parse HEAD^)" = 79bc096ceb43481d1c32e606991ef4dbd84d0505
+          git diff --check HEAD^ HEAD
+          git fetch --no-tags --depth=60 https://github.com/Electrostatics/pdb2pqr.git refs/pull/550/head:refs/check/550 refs/pull/552/head:refs/check/552
+          git config user.name "Local integration check"
+          git config user.email "check@example.invalid"
+          python -u - <<'PY'
+          import subprocess as sp,itertools
+          def git(*args):
+              return sp.check_output(['git',*args],text=True).strip()
+          head=git('rev-parse','HEAD')
+          base=git('rev-parse','HEAD^')
+          edits={'candidate':head,'550':'8a21418a9fac566f1b113434a93b30fd8b9d2289','552':'a8c770de1cc1c9c97e3a5df862fd72b59ed45071'}
+          for k,ref in edits.items():
+              if k!='candidate':
+                  assert git('rev-parse','refs/check/'+k)==ref
+              assert git('merge-base',ref,base)==('3717dcfa0478191b6d8c10cff05c9163bf961143' if k=='550' else base)
+              print('INPUT',k,ref)
+          results=set()
+          for x,y,z in itertools.permutations(edits):
+              first=git('merge-tree','--write-tree',edits[x],edits[y])
+              combined=git('commit-tree',first,'-p',edits[x],'-p',edits[y],'-m','Local comparison only')
+              tree=git('merge-tree','--write-tree',combined,edits[z])
+              print('MATCH',x,y,z,tree)
+              results.add(tree)
+          assert len(results)==1
+          merged=results.pop()
+          pair=git('merge-tree','--write-tree',edits['552'],edits['550'])
+          assert git('diff','--name-only',pair,merged).splitlines()==['pdb2pqr/io.py','tests/cli_test.py']
+          assert git('diff',pair,merged)==git('diff',base,head)
+          other=git('commit-tree',pair,'-p',edits['552'],'-p',edits['550'],'-m','Peers only')
+          git('worktree','add','--detach','../peers',other)
+          git('restore','--source='+merged,'--staged','--worktree','--','.')
+          assert git('write-tree')==merged
+          PY
+          git diff --stat --cached
+      - name: Check single-pass sizing and identical generated files after blank-line handling
+        run: |
+          export PYTHONHASHSEED=0 OPENBLAS_NUM_THREADS=1
+          python -u - <<'PY'
+          import subprocess, sys, os, json
+          from pathlib import Path
+          root=Path.cwd()
+          peers=(root.parent/'peers').resolve()
+          lines=(root/'tests/data/1AJJ.pdb').read_bytes().splitlines(keepends=True)
+          cut=[i for i,l in enumerate(lines) if l.startswith(b'ATOM')][149]+1
+          raw=b''.join(lines)
+          cases={'intact':raw,'leading':b'\n'+raw,'middle':b''.join(lines[:cut])+b'\n'+b''.join(lines[cut:]),'spaces':b''.join(lines[:cut])+b'  \r\n'+b''.join(lines[cut:])}
+          check=r'''
+          from pdb2pqr import main, io, psize
+          import sys, json, math
+          from pathlib import Path
+          assert Path(io.__file__).resolve()==Path(sys.argv[1])/'pdb2pqr/io.py',io.__file__
+          runs=[]
+          real=psize.Psize.parse_input
+          def observe(self,filename):
+              runs.append(self)
+              return real(self,filename)
+          psize.Psize.parse_input=observe
+          main.run_pdb2pqr(['--ff=AMBER',*sys.argv[3:],'--apbs-input','output.in','input.pdb','output.pqr'])
+          n=int(sys.argv[2])
+          with Path('output.pqr').open() as f:
+              atoms=io.read_pqr(f)
+          assert len(atoms)==513,len(atoms)
+          assert len(runs)==n and all(x is runs[0] for x in runs)
+          size=runs[0]
+          count=size.gotatom+size.gothet
+          assert count==len(atoms)*n
+          assert math.isclose(size.charge,n*math.fsum(x.charge for x in atoms),abs_tol=1e-6)
+          assert b'mol pqr output.pqr' in Path('output.in').read_bytes()
+          print('OBSERVED',len(atoms),count,len(runs),round(size.charge,5))
+          '''
+          for mode,opts in [('fixed',[]),('spaced',['--whitespace'])]:
+              ref=None
+              for label,data in cases.items():
+                  for k,src,n in [('peers',peers,2),('joint',root,1)]:
+                      wd=root/'compare'/mode/label/k
+                      wd.mkdir(parents=True)
+                      (wd/'input.pdb').write_bytes(data)
+                      cmd=[sys.executable,'-c',check,str(src),str(n),*opts]
+                      p=subprocess.run(cmd,cwd=wd,capture_output=True,text=True,env=dict(os.environ,PYTHONPATH=str(src)))
+                      assert not p.returncode,(label,k,p.stderr[-900:])
+                      msg=[l for l in p.stdout.splitlines()if l.startswith('OBSERVED')]
+                      assert len(msg)==1
+                      print('RESULT',mode,label,k,msg[0])
+                      vals=[(wd/name).read_bytes() for name in ['output.pqr','output.in']]
+                      if ref is None:ref=vals
+                      assert ref==vals,(mode,label,k)
+              print('MATCH',mode,'PQR and APBS input identical on both revisions and all four inputs')
+          PY
+      - name: Run all tests on the combined source
+        run: |
+          python -m pytest -o log_cli=false -q --tb=short
+          git diff --exit-code -- pdb2pqr tests
