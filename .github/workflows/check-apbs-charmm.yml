@@ -1,0 +1,93 @@
+name: Compare CHARMM PDB, PQR and APBS output on the 1AJJ regression fixture
+on:
+  push:
+    branches: ['verify/apbs-charmm-e1b16a8']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 33
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: e1b16a83f0db516be9fd70f8af4b3cbd1edecf7d
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.10"
+          activate-environment: "true"
+      - name: Verify commits and install from the upstream lock
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = e1b16a83f0db516be9fd70f8af4b3cbd1edecf7d
+          test "$(git rev-parse HEAD^)" = 0be42aa295e0a75e98f45d19df7fabe724fb5a0e
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          lscpu | grep "Model name"
+          uv pip sync requirements-ci.txt
+          uv pip install --no-deps --no-build-isolation -e .
+          python --version
+          ruff check . --config=ruff_essential.toml --statistics
+          ruff check --select I pdb2pqr/io.py tests/cli_test.py
+          ruff format --check pdb2pqr/io.py tests/cli_test.py
+          ruff check --exit-zero tests/cli_test.py
+      - name: Verify PQR and PDB readback and APBS input with both file formats
+        run: |
+          git worktree add --detach ../upstream HEAD^
+          python -u - <<'PY'
+          import math, os, subprocess, sys
+          from pathlib import Path
+          from pdb2pqr import pdb, psize
+          from pdb2pqr.structures import Atom
+          root = Path.cwd()
+          original = (root.parent / 'upstream').resolve()
+          assert Path(pdb.__file__).resolve() == root/'pdb2pqr/pdb.py'
+          fixture = root/'tests/data/1AJJ.pdb'
+          assert fixture.read_bytes() == (original/'tests/data/1AJJ.pdb').read_bytes()
+          runs = [('CHARMM',[]), ('CHARMM',['--whitespace']), ('AMBER',['--drop-water']), ('AMBER',['--drop-water','--whitespace'])]
+          for i,(ff,extra) in enumerate(runs):
+              outputs=[]
+              for source in (original,root):
+                  d=root/'comparisons'/str(i)/source.name
+                  d.mkdir(parents=True)
+                  env=dict(os.environ, PYTHONPATH=str(source))
+                  location=subprocess.check_output([sys.executable,'-c','from pdb2pqr import io;print(io.__file__)'],text=True,cwd=d,env=env)
+                  assert Path(location.strip()).resolve()==source/'pdb2pqr/io.py'
+                  args=[sys.executable,'-m','pdb2pqr','--ff='+ff,'--ffout=CHARMM','--titration-state-method=propka','--with-ph=2',*extra,'--pdb-output=converted.pdb','--apbs-input=output.in',str(fixture),'output.pqr']
+                  p=subprocess.run(args,cwd=d,env=env,capture_output=True)
+                  assert p.returncode==0,(args,p.stderr[-700:])
+                  out=[(d/f).read_bytes() for f in ('output.pqr','converted.pdb','output.in')]
+                  assert all(out) and b'mol pqr output.pqr' in out[2] and b'write pot dx' in out[2]
+                  outputs.append(out)
+                  with (d/'converted.pdb').open() as handle:
+                      records, errors=pdb.read_pdb(handle)
+                  assert not errors,errors
+                  names={}
+                  for rec in records:
+                      if isinstance(rec,(pdb.ATOM,pdb.HETATM)):
+                          assert not rec.alt_loc
+                          names.setdefault(rec.res_seq,set()).add(rec.res_name)
+                  assert all(len(ss)==1 for ss in names.values())
+                  for k in (9,16,36,37):assert names[k]=={'GLU'}
+                  for k in (25,29,32):assert names[k]=={'ASP'}
+                  if ff=='CHARMM':assert names[40]=={'ALA'} and names[42]=={'HOH'}
+                  rows=[l for l in out[0].decode().splitlines() if l.startswith(('ATOM','HETATM'))]
+                  atoms=[Atom.from_pqr_line(l) for l in rows]
+                  assert atoms and all(a is not None for a in atoms)
+                  for ks,label in [((9,16,36,37),'GLUP'),((25,29,32),'ASPP')]:
+                      for k in ks:assert {a.res_name for a in atoms if a.res_seq==k}=={label}
+                  size=psize.Psize()
+                  size.run_psize(d/'output.pqr')
+                  assert size.gotatom+size.gothet==len(atoms)
+                  assert math.isclose(size.charge,math.fsum(a.charge for a in atoms),abs_tol=1e-7)
+                  print('READBACK',i,source.name,ff,extra,len(rows),size.gothet,round(size.charge,5),list(map(len,out)))
+              for label,a,b in zip(('PQR','PDB','APBS'),*outputs):
+                  assert a==b,(i,label)
+              print('MATCH',i,ff,extra,'PQR, PDB and APBS exactly equal')
+          PY
+          git diff --exit-code HEAD -- pdb2pqr tests
