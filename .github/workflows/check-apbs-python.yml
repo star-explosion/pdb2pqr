@@ -1,0 +1,61 @@
+name: Check APBS sizing with remaining supported Python versions
+on:
+  push:
+    branches: ['verify/apbs-python-e1b16a8']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10','3.11','3.12','3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e1b16a83f0db516be9fd70f8af4b3cbd1edecf7d
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          version: "0.12.10"
+          activate-environment: "true"
+          enable-cache: false
+      - name: Check candidate and use the CI lock
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = e1b16a83f0db516be9fd70f8af4b3cbd1edecf7d
+          test "$(git rev-parse HEAD^)" = 0be42aa295e0a75e98f45d19df7fabe724fb5a0e
+          git diff --check HEAD^ HEAD
+          python --version
+          uv pip sync requirements-ci.txt
+          uv pip install --no-deps --no-build-isolation -e .
+          python -c "import pdb2pqr.io as io,pathlib;assert pathlib.Path(io.__file__).resolve()==pathlib.Path('pdb2pqr/io.py').resolve()"
+      - name: Prove the APBS count regression against the original implementation
+        run: |
+          export PYTHONDONTWRITEBYTECODE=1
+          git show HEAD^:pdb2pqr/io.py > pdb2pqr/io.py
+          rc=0
+          python -m pytest -q -o log_cli=false tests/cli_test.py::test_apbs_input_counts_each_atom_once > before.log 2>&1 || rc=$?
+          git show HEAD:pdb2pqr/io.py > pdb2pqr/io.py
+          test "$rc" = 1
+          grep -F 'assert size.gotatom + size.gothet == atoms' before.log
+          grep -F ' == 205' before.log
+          git diff --exit-code
+          python -m pytest -q -o log_cli=false tests/cli_test.py::test_apbs_input_counts_each_atom_once
+      - name: Run full test suite
+        run: |
+          set -o pipefail
+          if [ "${{ matrix.python }}" = "3.14" ]; then
+            coverage run -m pytest > suite.log 2>&1 || { tail -100 suite.log; exit 1; }
+            coverage report --include='*/pdb2pqr/io.py,*/pdb2pqr/psize.py,pdb2pqr/io.py,pdb2pqr/psize.py'
+          else
+            pytest > suite.log 2>&1 || { tail -100 suite.log; exit 1; }
+          fi
+          tail -12 suite.log
+          git diff --exit-code -- pdb2pqr/io.py tests/cli_test.py
