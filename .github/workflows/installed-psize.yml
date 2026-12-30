@@ -1,0 +1,152 @@
+name: Verify installed Psize reports, APBS files and process-level timings
+on:
+  push:
+    branches: ['verify/installed-psize-dc645c3']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'star-explosion/pdb2pqr'
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: dc645c3727865a715fb6603f42d81ce041069e8e
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          version: "0.12.10"
+          activate-environment: "false"
+          enable-cache: false
+      - name: Check the patch and install from the project lock
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = dc645c3727865a715fb6603f42d81ce041069e8e
+          test "$(git rev-parse HEAD^)" = b92a5ae92b8bd79e98a022b647f3a89033562f22
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'pdb2pqr/psize.py\ntests/psize_test.py')"
+          git worktree add --detach ../upstream HEAD^
+          cmp requirements-ci.txt ../upstream/requirements-ci.txt
+          for tag in A B; do
+            if [ "$tag" = A ]; then tree=../upstream; else tree=.; fi
+            uv venv --python "$(command -v python)" "env-$tag"
+            uv pip sync --python "env-$tag/bin/python" requirements-ci.txt
+            uv pip install --python "env-$tag/bin/python" --no-deps --no-build-isolation --no-cache "$tree"
+            test -x "env-$tag/bin/inputgen"
+          done
+          git diff --exit-code HEAD -- pdb2pqr tests
+      - name: Compare reports and files, then time fresh Python interpreters
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+
+          from pathlib import Path
+          import importlib.metadata, random, statistics, subprocess as sp, sys, time
+          base=Path.cwd()
+          drivers=[base/'env-A/bin/python',base/'env-B/bin/python']
+          trees=[base.parent/'upstream',base]
+          scratch=base/'measure'
+          scratch.mkdir()
+          def invoke(argv):
+              return sp.run(argv,cwd=scratch,capture_output=True,timeout=70)
+          probe="""
+          from pathlib import Path
+          import sys, importlib.metadata
+          from pdb2pqr import psize,io,inputgen
+          for m in (psize,io,inputgen):
+              path=Path(m.__file__).resolve()
+              assert path.is_relative_to(Path(sys.prefix).resolve())
+              assert path.read_bytes()==(Path(sys.argv[1])/'pdb2pqr'/path.name).read_bytes()
+              print(path)
+          print('ENV',sys.version.split()[0],importlib.metadata.version('pdb2pqr'))
+          """
+          for exe,tree in zip(drivers,trees):
+              a=invoke([exe,'-I','-c',probe,tree])
+              assert a.returncode==0,a.stderr[-550:]
+              print('VERIFIED',a.stdout.decode().strip())
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          pqr=sorted((base/'tests/data').glob('*.pqr'))
+          assert len(pqr)==49
+          pqr1=base/'tests/data/1AFS_ff=AMBER.pqr'
+          small=base/'tests/data/1A1P_assign-only_whitespace_ff=AMBER.pqr'
+          spaced=base/'tests/data/1AFS_whitespace_ff=AMBER.pqr'
+          pdb=base/'tests/data/1AFS.pdb'
+          assert pqr1 in pqr and small in pqr and spaced in pqr and pdb.exists()
+          # Only the public API runs in each worker. Include imports and report output.
+          report="""import sys
+          from pdb2pqr.psize import Psize
+          for file in sys.argv[1:]:
+              obj=Psize()
+              obj.run_psize(file)
+              print(obj)
+          """
+          # Compare each generated APBS input separately, with an identical input path.
+          dump="""import sys
+          from pathlib import Path
+          from pdb2pqr import io
+          dest=Path(sys.argv[1])
+          for file in sys.argv[2:]:
+              io.dump_apbs(file,str(dest/(Path(file).name+'.in')))
+          """
+          outs=[]
+          for i,d in enumerate(drivers):
+              dest=scratch/str(i)
+              dest.mkdir()
+              result=invoke([d,'-I','-c',dump,dest,*pqr])
+              assert result.returncode==0,result.stderr[-620:]
+              outputs={p.name:p.read_bytes()for p in dest.glob('*.in')}
+              assert len(outputs)==49 and all(b'mol pqr 'in v for v in outputs.values())
+              outs.append(outputs)
+          assert outs[0]==outs[1]
+          print('APBS',len(outs[0]),sum(map(len,outs[0].values())),'bytes matched')
+          # Capture the installed inputgen command as-is. Check identical exit and diagnostic or output.
+          for flags in [[],['--istrng','0.15']]:
+              both=[]
+              for i,exe in enumerate(drivers):
+                  p=scratch/('sample-'+str(len(flags))+'.pqr')
+                  p.write_bytes(pqr1.read_bytes())
+                  deck=p.with_suffix('.in')
+                  assert not deck.exists()
+                  proc=invoke([exe.parent/'inputgen',*flags,p])
+                  tail=proc.stderr.decode().strip().splitlines()[-1:] if proc.returncode else []
+                  data=deck.read_bytes()if deck.exists()else b''
+                  if not proc.returncode:assert data
+                  else:assert tail and 'TypeError:' in tail[0],tail
+                  both.append((proc.returncode,tail,data))
+              assert both[0]==both[1]
+              print('INPUTGEN',flags,'same exit and output or error',both[0][:2],len(both[0][2]))
+          rng=random.Random(902)
+          for title,paths in [('small',[small]),('default',[pqr1]),('spaced',[spaced]),('pdb',[pdb]),('all',pqr)]:
+              order=['AB','BA']*6
+              rng.shuffle(order)
+              results=[]
+              expected=None
+              for j,seq in enumerate(['AB','BA']+order):
+                  pair={}
+                  for key in seq:
+                      cmd=[drivers['AB'.index(key)],'-I','-c',report,*paths]
+                      start=time.perf_counter_ns()
+                      pr=invoke(cmd)
+                      pair[key]=(time.perf_counter_ns()-start)*1e-6
+                      assert pr.returncode==0,(title,key,pr.stderr[-650:])
+                      assert pr.stdout and (b'MOLECULE INFO' in pr.stdout or b'No ATOM' in pr.stdout),(title,pr.stdout[:210])
+                      if expected is None:expected=pr.stdout
+                      assert pr.stdout==expected,(key,title,j)
+                  if j>=2:results.append((pair['A'],pair['B']))
+              med=statistics.median
+              ratios=[100*(a-b)/a for a,b in results]
+              print('TIMING',title,len(paths),len(results),len(expected),[round(med(v),4)for v in zip(*results)],'paired ms',round(med(a-b for a,b in results),4),'paired pct',round(med(ratios),3),'wins',sum(p>0 for p in ratios))
+              print('RAW',title,order,results)
+          print('MATCH complete stdout for 140 fresh Python processes including 20 warmups')
+
+          PY
+          git diff --exit-code HEAD -- pdb2pqr tests
