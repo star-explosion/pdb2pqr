@@ -162,6 +162,21 @@ def test_whitespace_option_output():
     assert_extents(size, [-21.527, 36.762, -17.369], 1.6612)
 
 
+def test_delimited_pqr_converts_each_number_once(monkeypatch):
+    """A delimited PQR record can also line up with fixed columns."""
+    line = fixed_pqr_line(1.0, 2.0, 3.0)
+    converted = []
+
+    def convert(value):
+        converted.append(value)
+        return float(value)
+
+    monkeypatch.setattr(psize, "float", convert, raising=False)
+    fields = psize.parse_atom_fields(line)
+    assert fields == ([1.0, 2.0, 3.0], -0.25, 1.5)
+    assert len(converted) == 5
+
+
 def test_pdb_numeric_segment_id():
     """A numeric segment ID with no element must not become the radius."""
     line = (
