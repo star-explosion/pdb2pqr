@@ -68,6 +68,18 @@ def _is_shifted_pqr_record(line):
     )
 
 
+def _fixed_center(line):
+    """Return coordinates from columns 31-54 when they are fixed-width."""
+    # Standard records leave columns 28-30 blank. The shifted PQR layout
+    # can put an insertion code in column 28 instead.
+    fixed_prefix = not line[27:30].strip() or _is_shifted_pqr_record(line)
+    if fixed_prefix and all(
+        _FIXED_COORD.fullmatch(line[col : col + 8]) for col in (30, 38, 46)
+    ):
+        return [float(line[col : col + 8]) for col in (30, 38, 46)]
+    return None
+
+
 def parse_atom_fields(line):
     """Get the coordinates, charge, and radius from an ATOM/HETATM record.
 
@@ -82,30 +94,30 @@ def parse_atom_fields(line):
     :rtype:  ([float, float, float], float, float)
     :raises ValueError:  if the record cannot be parsed in either format
     """
-    # Standard records leave columns 28-30 blank. The shifted PQR layout
-    # can put an insertion code in column 28 instead.
-    fixed_prefix = not line[27:30].strip() or _is_shifted_pqr_record(line)
-    center = None
-    if fixed_prefix and all(
-        _FIXED_COORD.fullmatch(line[col : col + 8]) for col in (30, 38, 46)
+    # A numeric PDB segment ID would displace x in the last five words.
+    # Only try fixed columns first if the reserved columns are blank.
+    may_be_pdb = line[66:72] == "      "
+    center = _fixed_center(line) if may_be_pdb else None
+    if (
+        center is not None
+        and _PDB_PARAMETER.fullmatch(line[54:60])
+        and _PDB_PARAMETER.fullmatch(line[60:66])
     ):
-        center = [float(line[col : col + 8]) for col in (30, 38, 46)]
-        # PDB reserves columns 67-72 before the segment ID. A numeric ID
-        # would otherwise displace x from the last five whitespace fields.
-        if line[66:72] == "      " and all(
-            _PDB_PARAMETER.fullmatch(line[col : col + 6]) for col in (54, 60)
-        ):
-            return center, float(line[54:60]), float(line[60:66])
+        return center, float(line[54:60]), float(line[60:66])
 
-    # A whitespace-delimited PQR record can also line up with fixed columns.
-    words = line.split()
-    try:
-        values = [float(word) for word in words[-5:]]
-    except ValueError:
-        values = []
-    if len(words) >= 6 and len(values) >= 5:
-        return values[0:3], values[3], values[4]
+    # PQR records end in x, y, z, charge and radius.
+    words = line.rsplit(None, 5)
+    if len(words) == 6:
+        try:
+            x, y, z, charge, radius = map(float, words[1:])
+        except ValueError:
+            pass
+        else:
+            return [x, y, z], charge, radius
 
+    # Adjacent coordinates can run together in PQR output.
+    if not may_be_pdb:
+        center = _fixed_center(line)
     if center is not None:
         fields = line[54:].split()
         try:
